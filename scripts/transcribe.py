@@ -1,6 +1,9 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["faster-whisper>=1.1"]
+# dependencies = [
+#   "faster-whisper>=1.1",
+#   "av<16",  # faster-whisper passes av.open(metadata_errors=...), which PyAV 19 rejects
+# ]
 # ///
 """Transcribe voice notes or videos on this machine with faster-whisper.
 
