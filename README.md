@@ -2,8 +2,8 @@
 
 Two tools that use WhatsApp on your own number, connected as a linked device the same way WhatsApp Web is, through [Baileys](https://github.com/WhiskeySockets/Baileys):
 
-- **[Triage engine](#triage-engine).** A service that reads what your clients send you on WhatsApp, groups each burst of messages, and asks an AI model what to do with it: create a Jira ticket, reply, raise an urgent alert on Slack and email, or leave it alone.
-- **[MCP server](#mcp-server).** Lets an AI assistant such as Claude Code, Claude Desktop or Cursor read and send your WhatsApp messages.
+- **[Triage engine](#triage-engine).** A service that reads what your clients send you on WhatsApp, groups each burst of messages, transcribes any voice notes in it, and asks an AI model what to do with it: create a Jira ticket, reply, raise an urgent alert on Slack and email, or leave it alone.
+- **[MCP server](#mcp-server).** Lets an AI assistant such as Claude Code, Claude Desktop or Cursor read and send your WhatsApp messages and files, and download photos and voice notes, with a script to transcribe voice notes locally.
 
 > [!WARNING]
 > Baileys is unofficial and breaks WhatsApp's terms of service, so a number that uses it can be banned. Use it for ordinary conversations with people you already talk to. Never use it for bulk or unsolicited messages. Automatic replies add to the risk: start the triage engine with `DRY_RUN=true`, and turn replies off for clients who do not need them.
