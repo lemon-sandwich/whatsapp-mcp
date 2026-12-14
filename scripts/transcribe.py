@@ -19,7 +19,7 @@ from faster_whisper import WhisperModel
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("files", nargs="+")
-parser.add_argument("--language", help="e.g. en or ur; detected per file when left out")
+parser.add_argument("--language", help="e.g. en or es; detected per file when left out")
 parser.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "large-v3-turbo"))
 args = parser.parse_args()
 
