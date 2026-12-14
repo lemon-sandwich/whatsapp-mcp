@@ -11,6 +11,7 @@ import { startHealthServer } from './health.js';
 import { Jira } from './jira.js';
 import { createLlm } from './providers.js';
 import { openState } from './state.js';
+import { createTranscriber } from './transcribe.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -32,6 +33,7 @@ const whatsapp = new WhatsApp(
 );
 const state = await openState(config.redisUrl, config.debounceMs, config.maxWaitMs, logger);
 const notifiers = createNotifiers(config);
+const transcriber = createTranscriber(config.transcribe);
 const engine = new Engine({
   config,
   directory: config.directory,
@@ -39,6 +41,7 @@ const engine = new Engine({
   store,
   whatsapp,
   llm: createLlm(config.llm),
+  transcriber,
   jira: new Jira(config.jira),
   notifiers,
   logger,
@@ -54,6 +57,7 @@ const health = startHealthServer(
     clients: config.directory.clients().length,
     fallback: !!config.directory.fallback,
     llm: { provider: config.llm.provider, model: config.llm.model },
+    transcription: transcriber?.name ?? 'off',
     jira: new URL(config.jira.baseUrl).host,
     alerts: notifiers.map((n) => n.name),
     buffer: state.kind,
@@ -66,6 +70,7 @@ logger.info(
   {
     clients: config.directory.clients().map((c) => c.name),
     llm: { provider: config.llm.provider, model: config.llm.model },
+    transcription: transcriber?.name ?? 'off',
     rules: config.rulesFile,
     dryRun: config.dryRun,
   },

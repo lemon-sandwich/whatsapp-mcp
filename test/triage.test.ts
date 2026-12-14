@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Redis } from 'ioredis';
 import pino from 'pino';
-import { Store, type Message } from '../src/store.js';
+import { Store, type Media, type Message } from '../src/store.js';
 import { slackNotifier, type Alert, type Notifier } from '../src/triage/alerts.js';
 import { parseClients } from '../src/triage/clients.js';
 import { ConfigError, loadConfig } from '../src/triage/config.js';
@@ -15,6 +15,7 @@ import { buildPrompt, parseDecision, type Decision, type Prompt } from '../src/t
 import { geminiModel } from '../src/triage/llm-gemini.js';
 import { openaiModel } from '../src/triage/llm-openai.js';
 import { MemoryState, RedisState, type State } from '../src/triage/state.js';
+import { openaiTranscriber, parseScriptOutput, type Recording, type Transcriber } from '../src/triage/transcribe.js';
 
 const ACME = '15550001111@s.whatsapp.net';
 const ACME_GROUP = '120363000000000009@g.us';
@@ -95,6 +96,20 @@ describe('configuration', () => {
     );
   });
 
+  it('transcribes with OpenAI when an OpenAI key is at hand, and needs one when asked to', () => {
+    assert.equal(loadConfig(base(), tempDir()).transcribe, undefined, 'Claude takes no audio, so off by default');
+    const config = loadConfig({ ...base(), LLM_PROVIDER: 'anthropic', OPENAI_API_KEY: 'sk-oa', TRANSCRIBE_LANGUAGE: 'es' }, tempDir());
+    assert.deepEqual(config.transcribe, { provider: 'openai', apiKey: 'sk-oa', model: 'gpt-4o-transcribe', language: 'es' });
+    assert.equal(loadConfig({ ...base(), OPENAI_API_KEY: 'sk-oa', LLM_PROVIDER: 'anthropic', TRANSCRIBE_PROVIDER: 'off' }, tempDir()).transcribe, undefined);
+    assert.throws(
+      () => loadConfig({ ...base(), TRANSCRIBE_PROVIDER: 'openai', TRANSCRIBE_LANGUAGE: 'Spanish' }, tempDir()),
+      (e: ConfigError) =>
+        e.problems.length === 2 &&
+        e.problems.some((p) => p.includes('needs OPENAI_API_KEY or TRANSCRIBE_API_KEY')) &&
+        e.problems.some((p) => p.startsWith('TRANSCRIBE_LANGUAGE: must be a language code')),
+    );
+  });
+
   it('says where to find the clients file when it is missing', () => {
     const { CLIENTS_JSON, ...env } = base();
     assert.throws(() => loadConfig(env, tempDir()), (e: ConfigError) => e.problems.some((p) => p.includes('Copy clients.example.json')));
@@ -155,8 +170,21 @@ const decision = (over: Partial<Decision> = {}): Decision => ({
   ...over,
 });
 
-function setup(over: { decide?: (p: Prompt) => Promise<Decision>; jira?: () => Promise<{ key: string; url: string }>; dryRun?: boolean; fallback?: boolean } = {}) {
+const VOICE: Media = { type: 'audioMessage', mimetype: 'audio/ogg; codecs=opus', mediaKey: 'a2V5', directPath: '/v/t62/voice' };
+
+function setup(
+  over: {
+    decide?: (p: Prompt) => Promise<Decision>;
+    jira?: () => Promise<{ key: string; url: string }>;
+    dryRun?: boolean;
+    fallback?: boolean;
+    transcriber?: Transcriber;
+    download?: () => Promise<string>;
+  } = {},
+) {
   let now = T0;
+  const mediaDir = tempDir();
+  const downloads: string[] = [];
   const store = new Store(join(tempDir(), 'store.json'));
   store.setName(ACME, 'Jane Doe');
   const prompts: Prompt[] = [];
@@ -175,7 +203,15 @@ function setup(over: { decide?: (p: Prompt) => Promise<Decision>; jira?: () => P
         return `SENT${sent.length}`;
       },
       me: () => [SELF],
+      download: async (_chat, m) => {
+        if (over.download) return over.download();
+        const path = join(mediaDir, `${m.id}.ogg`);
+        writeFileSync(path, 'OggS');
+        downloads.push(path);
+        return path;
+      },
     },
+    transcriber: over.transcriber,
     llm: {
       decide: async (p) => {
         prompts.push(p);
@@ -193,13 +229,30 @@ function setup(over: { decide?: (p: Prompt) => Promise<Decision>; jira?: () => P
     now: () => now,
   });
   let n = 0;
-  const receive = (chat: string, text: string, fromMe = false, id = `M${++n}`) =>
-    engine.receive(chat, { id, ts: Math.floor(now / 1000), fromMe, sender: fromMe ? undefined : chat, text } satisfies Message);
+  // Like the WhatsApp class, store each message before the engine hears of it.
+  const receive = (chat: string, text: string, fromMe = false, id = `M${++n}`, media?: Media) => {
+    const message: Message = { id, ts: Math.floor(now / 1000), fromMe, sender: fromMe ? undefined : chat, text, media };
+    store.add(chat, message);
+    return engine.receive(chat, message);
+  };
   const wait = async (ms: number) => {
     now += ms;
     await engine.tick();
   };
-  return { engine, store, prompts, issues, sent, alerts, receive, wait };
+  return { engine, store, prompts, issues, sent, alerts, downloads, receive, wait };
+}
+
+/** A transcriber that answers from a list, and records what it was given. */
+function fakeTranscriber(results: (string | Error)[]) {
+  const calls: Recording[][] = [];
+  const transcriber: Transcriber = {
+    name: 'fake',
+    transcribe: async (recordings) => {
+      calls.push(recordings);
+      return recordings.map((_, i) => results[i] ?? new Error('no result'));
+    },
+  };
+  return { transcriber, calls };
 }
 
 describe('triage engine', () => {
@@ -309,6 +362,41 @@ describe('triage engine', () => {
     assert.deepEqual(off.sent, []);
   });
 
+  it('transcribes voice notes for the prompt and the ticket, deletes the download, and keeps the transcript for history', async () => {
+    const { transcriber, calls } = fakeTranscriber(['the login page shows a blank screen']);
+    const t = setup({ transcriber });
+    await t.receive(ACME, '[audio]', false, 'V1', VOICE);
+    await t.receive(ACME, '[image] see this', false, 'P1', { ...VOICE, type: 'imageMessage', mimetype: 'image/jpeg' });
+    await t.wait(16_000);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]!.map((r) => r.mimetype), ['audio/ogg; codecs=opus'], 'only the voice note, not the photo');
+    assert.match(t.prompts[0]!.user, /\[audio\]\nTranscript: the login page shows a blank screen/);
+    assert.equal(t.issues[0]?.messages[0]?.text, '[audio]\nTranscript: the login page shows a blank screen');
+    assert.equal(existsSync(t.downloads[0]!), false, 'the recording is deleted');
+
+    await t.receive(ACME, 'any news?');
+    await t.wait(16_000);
+    assert.equal(calls.length, 1, 'not transcribed twice');
+    assert.match(t.prompts[1]!.user, /Transcript: the login page shows a blank screen[\s\S]*any news\?/, 'history shows the transcript');
+  });
+
+  it('keeps the placeholder and still triages when a recording cannot be fetched or transcribed', async () => {
+    const failing = setup({ transcriber: fakeTranscriber([new Error('quota exceeded')]).transcriber });
+    await failing.receive(ACME, '[audio]', false, 'V1', VOICE);
+    await failing.wait(16_000);
+    assert.equal(failing.prompts.length, 1);
+    assert.doesNotMatch(failing.prompts[0]!.user, /Transcript:/);
+    assert.equal(existsSync(failing.downloads[0]!), false, 'deleted after a failed transcription too');
+
+    const { transcriber, calls } = fakeTranscriber([]);
+    const gone = setup({ transcriber, download: async () => Promise.reject(new Error('media expired')) });
+    await gone.receive(ACME, '[audio]', false, 'V1', VOICE);
+    await gone.wait(16_000);
+    assert.equal(calls.length, 0);
+    assert.equal(gone.prompts.length, 1);
+    assert.equal(gone.issues[0]?.messages[0]?.text, '[audio]');
+  });
+
   it('triages buffered messages at shutdown', async () => {
     const t = setup();
     await t.receive(ACME, 'last message before a deploy');
@@ -402,6 +490,44 @@ describe('model adapters', () => {
     assert.match(prompt.system, /# Rules\n\nRule one\./);
     assert.match(prompt.user, /Earlier conversation[^\n]*\n\[2027-01-15 08:00 UTC\] Us: Deployed v2/);
     assert.match(prompt.user, /New messages to triage, oldest first:\n\[2027-01-15 08:00 UTC\] Jane: v2 broke login/);
+  });
+});
+
+describe('transcription', () => {
+  const recording = (bytes: number) => {
+    const path = join(tempDir(), 'V1.ogg');
+    writeFileSync(path, 'OggS');
+    if (bytes) truncateSync(path, bytes);
+    return { path, mimetype: 'audio/ogg; codecs=opus' };
+  };
+
+  it('sends each recording to OpenAI with the model and language, and returns an error in place of a failed one', async () => {
+    const forms: FormData[] = [];
+    let status = 200;
+    const fetcher = (async (url: string, init: RequestInit) => {
+      assert.equal(url, 'https://api.openai.com/v1/audio/transcriptions');
+      assert.deepEqual(init.headers, { authorization: 'Bearer sk-oa' });
+      forms.push(init.body as FormData);
+      return status === 200 ? Response.json({ text: ' the site is down ' }) : new Response('rate limited', { status });
+    }) as typeof fetch;
+    const openai = openaiTranscriber('sk-oa', 'gpt-4o-transcribe', 'es', fetcher);
+    assert.deepEqual(await openai.transcribe([recording(0)]), ['the site is down']);
+    const file = forms[0]!.get('file') as File;
+    assert.deepEqual([file.name, file.type, forms[0]!.get('model'), forms[0]!.get('language')], ['V1.ogg', 'audio/ogg', 'gpt-4o-transcribe', 'es']);
+
+    status = 429;
+    const [failed] = await openai.transcribe([recording(0)]);
+    assert.match(String(failed), /OpenAI returned 429: rate limited/);
+    const [tooBig] = await openai.transcribe([recording(26 * 1024 * 1024)]);
+    assert.match(String(tooBig), /25 MB/);
+    assert.equal(forms.length, 2, 'the large file is never uploaded');
+  });
+
+  it("splits the local script's output back into one transcript per file", () => {
+    const stdout = '== A1.ogg (ur, 12s)\nfirst line\nsecond line\n\n== B2.mp4 (en, 3s)\nhello\n';
+    const [a, b, missing] = parseScriptOutput(stdout, ['A1.ogg', 'B2.mp4', 'C3.ogg']);
+    assert.deepEqual([a, b], ['first line\nsecond line', 'hello']);
+    assert.ok(missing instanceof Error);
   });
 });
 

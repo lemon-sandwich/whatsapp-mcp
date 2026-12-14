@@ -1,19 +1,27 @@
+import { rmSync } from 'node:fs';
 import type { Logger } from 'pino';
-import type { Message, Store } from '../store.js';
+import { KEEP, type Media, type Message, type Store } from '../store.js';
 import type { Alert, Notifier } from './alerts.js';
 import type { Client, Directory } from './clients.js';
 import type { Config } from './config.js';
 import type { CreatedIssue, Jira } from './jira.js';
 import { buildPrompt, TICKET_TOKEN, type Decision, type Line, type Llm } from './llm.js';
-import { ALL, type Batch, type State } from './state.js';
+import { ALL, type Batch, type Pending, type State } from './state.js';
+import type { Transcriber } from './transcribe.js';
 
 export interface EngineDeps {
   config: Pick<Config, 'rules' | 'historyMessages' | 'humanPauseMs' | 'defaultPauseMs' | 'maxAgeMs' | 'dryRun'>;
   directory: Directory;
   state: State;
   store: Pick<Store, 'messages' | 'label'>;
-  whatsapp: { sendText(jid: string, text: string): Promise<string | undefined>; me(): string[] };
+  whatsapp: {
+    sendText(jid: string, text: string): Promise<string | undefined>;
+    me(): string[];
+    download(chatJid: string, message: Message & { media: Media }): Promise<string>;
+  };
   llm: Llm;
+  /** Turns voice notes and videos into text for the model; without one it sees only "[audio]". */
+  transcriber?: Transcriber;
   jira: Pick<Jira, 'create'>;
   notifiers: Notifier[];
   logger: Logger;
@@ -22,6 +30,8 @@ export interface EngineDeps {
 
 const CREATES = new Set<Decision['action']>(['CREATE_JIRA', 'CREATE_AND_REPLY']);
 const REPLIES = new Set<Decision['action']>(['REPLY_ONLY', 'CREATE_AND_REPLY']);
+/** Media types with speech in them: voice notes and audio files, videos, and round video notes. */
+const SPOKEN = new Set(['audioMessage', 'videoMessage', 'ptvMessage']);
 
 /**
  * Message intake and batch triage. Intake buffers client messages, pauses auto-replies when you answer a
@@ -31,6 +41,8 @@ const REPLIES = new Set<Decision['action']>(['REPLY_ONLY', 'CREATE_AND_REPLY']);
 export class Engine {
   private readonly seen = new Recent(5000);
   private readonly sent = new Recent(1000);
+  /** Transcripts by message id, so a voice note reads as text when it comes back as history. */
+  private readonly transcripts = new Map<string, string>();
   private ticking = false;
 
   constructor(private readonly deps: EngineDeps) {}
@@ -69,12 +81,13 @@ export class Engine {
     if (!client) return;
     const chat = this.deps.store.label(batch.chat);
     const log = logger.child({ client: client.name, chat, messages: batch.messages.length });
-    const snippet = batch.messages.map((m) => `${m.sender}: ${m.text}`).join('\n');
+    const messages = await this.transcribe(batch, log);
+    const snippet = messages.map((m) => `${m.sender}: ${m.text}`).join('\n');
     const base = { client: client.name, chat, snippet };
 
     let decision: Decision;
     try {
-      decision = await llm.decide(buildPrompt(client, config.rules, this.history(batch), batch.messages));
+      decision = await llm.decide(buildPrompt(client, config.rules, this.history(batch), messages));
     } catch (e) {
       log.error({ err: e }, 'triage failed');
       await this.alert({ ...base, title: `Triage failed: ${client.name}`, reason: (e as Error).message });
@@ -98,7 +111,7 @@ export class Engine {
           assignee: client.defaultAssignee,
           client: client.name,
           chat,
-          messages: batch.messages,
+          messages,
         });
         log.info({ key: ticket.key }, 'created Jira ticket');
       } catch (e) {
@@ -114,6 +127,55 @@ export class Engine {
     if (REPLIES.has(decision.action) && decision.whatsappReply) {
       await this.reply(client, batch.chat, fillTicket(decision.whatsappReply, ticket?.key), log);
     }
+  }
+
+  /**
+   * The batch with a transcript under each voice note and video. Downloads are deleted once transcribed.
+   * A recording that cannot be fetched or transcribed keeps its "[audio]" placeholder.
+   */
+  private async transcribe(batch: Batch, log: Logger): Promise<Pending[]> {
+    const { transcriber, store, whatsapp } = this.deps;
+    if (!transcriber) return batch.messages;
+    // The buffered message has only its text; the stored copy has the download keys.
+    const stored = new Map(store.messages(batch.chat, KEEP).map((m) => [m.id, m]));
+    const spoken = batch.messages.flatMap((p) => {
+      const m = stored.get(p.id);
+      return m?.media && SPOKEN.has(m.media.type) && !this.transcripts.has(m.id) ? [{ ...m, media: m.media }] : [];
+    });
+    const recordings: { id: string; path: string; mimetype: string }[] = [];
+    try {
+      for (const m of spoken) {
+        try {
+          recordings.push({ id: m.id, path: await whatsapp.download(batch.chat, m), mimetype: m.media.mimetype });
+        } catch (e) {
+          log.warn({ err: e, id: m.id }, 'could not download a recording; the model sees only its placeholder');
+        }
+      }
+      if (recordings.length) {
+        const results = await transcriber.transcribe(recordings);
+        results.forEach((result, i) => {
+          const { id } = recordings[i]!;
+          if (result instanceof Error) log.warn({ err: result, id }, 'could not transcribe a recording; the model sees only its placeholder');
+          else if (result) this.remember(id, result);
+        });
+        log.info({ recordings: recordings.length, with: transcriber.name }, 'transcribed');
+      }
+    } catch (e) {
+      log.warn({ err: e }, 'transcription failed; the model sees only the placeholders');
+    } finally {
+      for (const r of recordings) rmSync(r.path, { force: true });
+    }
+    return batch.messages.map((p) => ({ ...p, text: this.withTranscript(p.id, p.text) }));
+  }
+
+  private withTranscript(id: string, text: string): string {
+    const transcript = this.transcripts.get(id);
+    return transcript ? `${text}\nTranscript: ${transcript}` : text;
+  }
+
+  private remember(id: string, transcript: string): void {
+    this.transcripts.set(id, transcript);
+    if (this.transcripts.size > 2000) this.transcripts.delete(this.transcripts.keys().next().value!);
   }
 
   private async intake(chat: string, message: Message): Promise<void> {
@@ -235,7 +297,7 @@ export class Engine {
       .messages(batch.chat, config.historyMessages + batch.messages.length)
       .filter((m) => !ids.has(m.id))
       .slice(-config.historyMessages)
-      .map((m) => ({ ts: m.ts, who: m.fromMe ? 'Us' : store.label(m.sender ?? batch.chat), text: m.text }));
+      .map((m) => ({ ts: m.ts, who: m.fromMe ? 'Us' : store.label(m.sender ?? batch.chat), text: this.withTranscript(m.id, m.text) }));
   }
 
   private async run(batches: Batch[]): Promise<void> {

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -39,6 +40,10 @@ export interface Config {
   llm: { provider: Provider; apiKey: string; model: string };
   jira: { baseUrl: string; email: string; apiToken: string };
   slack?: { webhookUrl: string; mention?: string };
+  /** Voice note and video transcription; undefined when off. */
+  transcribe?:
+    | { provider: 'openai'; apiKey: string; model: string; language?: string }
+    | { provider: 'local'; script: string; model?: string; language?: string };
   email?: EmailConfig;
   debounceMs: number;
   maxWaitMs: number;
@@ -91,6 +96,10 @@ const envSchema = z.object({
   JIRA_BASE_URL: blank(z.url({ protocol: /^https?$/ })),
   JIRA_EMAIL: blank(z.email()),
   JIRA_API_TOKEN: blank(z.string().trim()),
+  TRANSCRIBE_PROVIDER: blank(z.enum(['openai', 'local', 'off']).optional()),
+  TRANSCRIBE_API_KEY: text(),
+  TRANSCRIBE_MODEL: text(),
+  TRANSCRIBE_LANGUAGE: blank(z.string().regex(/^[a-z]{2,3}$/, 'must be a language code such as en or ur').optional()),
   SLACK_WEBHOOK_URL: blank(z.url({ protocol: /^https$/ }).optional()),
   SLACK_MENTION: text(),
   ALERT_EMAIL_TO: text(),
@@ -131,6 +140,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   if (!provider && !chosen) problems.push('Set LLM_PROVIDER (anthropic, openai or gemini) and its API key, e.g. ANTHROPIC_API_KEY.');
   const apiKey = provider && (raw('LLM_API_KEY') ?? raw(KEY_VARS[provider]));
   if (provider && !apiKey) problems.push(`${KEY_VARS[provider]} (or LLM_API_KEY) is missing.`);
+
+  // Transcription is on by default when an OpenAI key is at hand; Claude's API takes no audio.
+  const openaiKey = raw('TRANSCRIBE_API_KEY') ?? raw('OPENAI_API_KEY') ?? (provider === 'openai' ? raw('LLM_API_KEY') : undefined);
+  const transcription = raw('TRANSCRIBE_PROVIDER') ?? (openaiKey ? 'openai' : 'off');
+  if (transcription === 'openai' && !openaiKey) problems.push('TRANSCRIBE_PROVIDER=openai needs OPENAI_API_KEY or TRANSCRIBE_API_KEY.');
+  if (transcription === 'local' && spawnSync('uv', ['--version']).status !== 0) {
+    problems.push('TRANSCRIBE_PROVIDER=local needs uv (https://docs.astral.sh/uv/). The Docker image does not include it; use openai there.');
+  }
 
   if (raw('ALERT_EMAIL_TO')) {
     if (!raw('ALERT_EMAIL_FROM')) problems.push('ALERT_EMAIL_FROM is missing; urgent emails need a sender address.');
@@ -198,6 +215,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     llm: { provider, apiKey, model: e.LLM_MODEL ?? DEFAULT_MODELS[provider] },
     jira: { baseUrl: e.JIRA_BASE_URL.replace(/\/+$/, ''), email: e.JIRA_EMAIL, apiToken: e.JIRA_API_TOKEN },
     slack: e.SLACK_WEBHOOK_URL ? { webhookUrl: e.SLACK_WEBHOOK_URL, mention: e.SLACK_MENTION } : undefined,
+    transcribe:
+      transcription === 'openai'
+        ? { provider: 'openai', apiKey: openaiKey!, model: e.TRANSCRIBE_MODEL ?? 'gpt-4o-transcribe', language: e.TRANSCRIBE_LANGUAGE }
+        : transcription === 'local'
+          ? {
+              provider: 'local',
+              script: fileURLToPath(new URL('../../../scripts/transcribe.py', import.meta.url)),
+              model: e.TRANSCRIBE_MODEL,
+              language: e.TRANSCRIBE_LANGUAGE,
+            }
+          : undefined,
     email,
     debounceMs: e.DEBOUNCE_SECONDS * 1000,
     maxWaitMs: e.DEBOUNCE_MAX_SECONDS * 1000,

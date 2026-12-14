@@ -63,7 +63,8 @@ const INSTRUCTIONS = `You triage WhatsApp messages that a software team receives
 - jiraTicket: set it when the action creates a ticket, otherwise null. Write the summary as a short imperative title. Write the description for the developer who picks the ticket up: what the client wants, the details and steps they gave, and what is still unclear. The original messages are attached to the ticket automatically, so do not paste them.
 - whatsappReply: set it when the action replies, otherwise null. Write it in the language the client used, short and polite. When the action creates a ticket, put the token ${TICKET_TOKEN} on its own line where the ticket number belongs, for example "Ticket: ${TICKET_TOKEN}"; the system replaces it. Never promise a date, deadline, or time estimate, and never mention prices or costs.
 - isUrgent and urgencyReason: as the rules below define. urgencyReason is null when isUrgent is false.
-- Messages shown as [audio], [image], [video] or [document: name] are attachments you cannot see or hear. Do not guess their content.`;
+- Messages shown as [audio], [image], [video] or [document: name] are attachments you cannot see or hear. Do not guess their content.
+- A "Transcript:" line under [audio] or [video] is a machine transcript of the recording. It may mishear words, names and numbers.`;
 
 export interface Line {
   ts: number;

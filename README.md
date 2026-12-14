@@ -21,7 +21,8 @@ Two tools that use WhatsApp on your own number, connected as a linked device the
 flowchart LR
     WA[WhatsApp<br/>linked device] --> IN[Intake<br/>client mapping, manual-reply pause, /pause]
     IN --> DB[Debouncer<br/>memory or Redis]
-    DB --> AI[AI router<br/>Anthropic, OpenAI or Gemini]
+    DB --> TR[Transcription<br/>voice notes and videos]
+    TR --> AI[AI router<br/>Anthropic, OpenAI or Gemini]
     AI -->|CREATE_JIRA| JI[Jira Cloud]
     AI -->|isUrgent| SL[Slack]
     AI -->|isUrgent| EM[Email<br/>SMTP or Resend]
@@ -30,8 +31,9 @@ flowchart LR
 
 1. **Intake.** Only chats listed in `clients.json` count. Each one maps to a client name, a Jira project, an assignee and notes about the project. Everything else is ignored, unless you configure a fallback project.
 2. **Debouncer.** Clients often send several short messages in a row. The engine waits until a chat has been quiet for `DEBOUNCE_SECONDS` (15 by default), or `DEBOUNCE_MAX_SECONDS` after the first message, and handles the burst as one batch.
-3. **AI router.** The batch goes to the model together with the chat's last `HISTORY_MESSAGES` messages, the client's project notes and your rules from `rules.md`. The model answers with JSON in a fixed schema: an action (`CREATE_JIRA`, `REPLY_ONLY`, `CREATE_AND_REPLY` or `IGNORE`), whether it is urgent and why, the ticket, and the reply. The engine checks that JSON against the schema before acting on it.
-4. **Actions.** The engine creates the Jira ticket with the original messages quoted in it. If the batch is urgent, it alerts Slack and email. Then it sends the reply on WhatsApp, with the new ticket key in it.
+3. **Transcription.** When transcription is on, the engine downloads each voice note and video in the batch, transcribes it and deletes the file. The transcript goes under the `[audio]` placeholder, so the model, the Jira ticket and later conversation history all read it as text.
+4. **AI router.** The batch goes to the model together with the chat's last `HISTORY_MESSAGES` messages, the client's project notes and your rules from `rules.md`. The model answers with JSON in a fixed schema: an action (`CREATE_JIRA`, `REPLY_ONLY`, `CREATE_AND_REPLY` or `IGNORE`), whether it is urgent and why, the ticket, and the reply. The engine checks that JSON against the schema before acting on it.
+5. **Actions.** The engine creates the Jira ticket with the original messages quoted in it. If the batch is urgent, it alerts Slack and email. Then it sends the reply on WhatsApp, with the new ticket key in it.
 
 A failure at any step is logged and does not stop the engine. When the model or Jira fails, the engine sends an alert, so no client message is lost without anyone knowing.
 
@@ -83,6 +85,13 @@ The login and message cache live in the `whatsapp-data` volume, so the engine st
 | Google Gemini | `GEMINI_API_KEY` | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `gemini-2.5-flash` |
 
 Set `LLM_MODEL` to use another model. It must support JSON-schema output. With Anthropic, the engine asks for low effort, since triage is classification, and turns on the API's server-side fallback, so a request the model declines on policy grounds is retried on a fallback model.
+
+**Voice notes (optional).** Without transcription, the model sees only `[audio]` in place of a voice note. Turn it on in one of two ways:
+
+- **OpenAI.** Transcription is on whenever `OPENAI_API_KEY` is set, and uses `gpt-4o-transcribe`. If your triage model is Claude or Gemini, set `LLM_PROVIDER` too, since two keys make the choice ambiguous, or put the key in `TRANSCRIBE_API_KEY` instead. OpenAI refuses recordings over 25 MB, so a long video keeps its placeholder.
+- **Local.** Set `TRANSCRIBE_PROVIDER=local` to run [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on the engine's own CPU, so recordings never leave the machine. It needs [uv](https://docs.astral.sh/uv/), which the Docker image does not include, so use it with the Node quickstart. The first transcription downloads the model, about 1.6 GB, and a voice note takes several seconds on a laptop CPU.
+
+Whisper detects the language of each recording. Set `TRANSCRIBE_LANGUAGE` to a language code such as `es` when your clients speak one language and it guesses wrong. Set `TRANSCRIBE_PROVIDER=off` to turn transcription off while an OpenAI key is set.
 
 **Jira.**
 
@@ -176,6 +185,7 @@ Pauses are kept in Redis when `REDIS_URL` is set, and in memory otherwise.
   "clients": 2,
   "fallback": false,
   "llm": { "provider": "anthropic", "model": "claude-opus-5-5" },
+  "transcription": "openai (gpt-4o-transcribe)",
   "jira": "your-team.atlassian.net",
   "alerts": ["slack", "email (Resend)"],
   "buffer": "redis"
@@ -217,7 +227,8 @@ The full list of settings, with what each one does, is in [`.env.example`](.env.
 - **No pairing code in the log:** set `WHATSAPP_PHONE` and restart. A code expires after about two minutes, and a new one follows.
 - **Messages arrive but nothing happens:** check that the chat is in `clients.json`. Messages older than `MAX_MESSAGE_AGE_MINUTES` when they arrive, such as after downtime, are left for a human.
 - **Replies stopped:** you probably replied to that client yourself, which pauses replies. Send `/status` in your own chat.
-- **Voice notes and photos:** the model sees `[audio]` or `[image]` in their place and cannot hear or see them. Say in `rules.md` what it should do then, for example create a ticket asking a developer to listen to the voice note.
+- **Voice notes:** turn on transcription, as in [Get the credentials](#get-the-credentials). The `transcription` field of `/health` shows whether it is on. When a recording cannot be downloaded or transcribed, the log says why and the model sees only `[audio]`.
+- **Photos and documents:** the model sees `[image]` or `[document: name]` and cannot open them. Say in `rules.md` what it should do then, for example create a ticket asking a developer to look at the screenshot.
 
 ## MCP server
 
