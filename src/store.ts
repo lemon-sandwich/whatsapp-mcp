@@ -8,6 +8,18 @@ export interface Message {
   /** JID of who sent it; unset for your own messages */
   sender?: string;
   text: string;
+  /** Download keys of a photo, video, voice note, document or sticker */
+  media?: Media;
+}
+
+export interface Media {
+  /** The message content field it came from, e.g. audioMessage */
+  type: string;
+  mimetype: string;
+  /** base64 */
+  mediaKey: string;
+  directPath: string;
+  fileName?: string;
 }
 
 interface Data {
@@ -73,7 +85,15 @@ export class Store {
 
   add(chatJid: string, message: Message): void {
     const chat = (this.data.chats[this.pn(chatJid)] ??= { ts: 0, messages: [] });
-    if (chat.messages.some((m) => m.id === message.id)) return;
+    const known = chat.messages.find((m) => m.id === message.id);
+    if (known) {
+      // A message fetched again from the phone brings the download keys an older cache entry lacks.
+      if (message.media && !known.media) {
+        known.media = message.media;
+        this.save();
+      }
+      return;
+    }
     chat.messages.push(message);
     chat.messages.sort((a, b) => a.ts - b.ts);
     chat.messages.splice(0, chat.messages.length - KEEP);

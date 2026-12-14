@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   getContentType,
   isJidBroadcast,
   isJidGroup,
@@ -11,6 +12,7 @@ import makeWASocket, {
   isPnUser,
   jidNormalizedUser,
   normalizeMessageContent,
+  proto,
   toNumber,
   useMultiFileAuthState,
   type AnyMessageContent,
@@ -20,7 +22,7 @@ import makeWASocket, {
 } from 'baileys';
 import type { Logger } from 'pino';
 import type { Client } from './server.js';
-import type { Store } from './store.js';
+import type { Media, Message, Store } from './store.js';
 
 export const NOT_LINKED =
   'WhatsApp is not linked. Ask the user for their WhatsApp number with country code, then call link_whatsapp.';
@@ -35,6 +37,7 @@ export class WhatsApp implements Client {
 
   constructor(
     private readonly authDir: string,
+    private readonly mediaDir: string,
     private readonly store: Store,
     private readonly logger: Logger,
   ) {}
@@ -65,6 +68,42 @@ export class WhatsApp implements Client {
 
   async sendFile(jid: string, path: string, caption?: string): Promise<void> {
     await (await this.ready()).sendMessage(jid, fileContent(path, caption));
+  }
+
+  async history(chatJid: string, before: Message, count: number): Promise<void> {
+    const sock = await this.ready();
+    // listen() was registered first, so the store holds the messages by the time this resolves.
+    const received = new Promise<void>((resolve) => {
+      const done = (history: { syncType?: proto.HistorySync.HistorySyncType | null }) => {
+        if (history.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) return;
+        sock.ev.off('messaging-history.set', done);
+        resolve();
+      };
+      sock.ev.on('messaging-history.set', done);
+      setTimeout(() => {
+        sock.ev.off('messaging-history.set', done);
+        resolve();
+      }, 15_000).unref();
+    });
+    await sock.fetchMessageHistory(count, keyOf(chatJid, before), before.ts);
+    await received;
+  }
+
+  async download(chatJid: string, message: Message & { media: Media }): Promise<string> {
+    const sock = await this.ready();
+    const { type, mediaKey, directPath, mimetype } = message.media;
+    // downloadMediaMessage treats content without a `url` field as not media; the download itself uses directPath.
+    const content = { mediaKey: Buffer.from(mediaKey, 'base64'), directPath, mimetype, url: undefined };
+    const data = await downloadMediaMessage(
+      { key: keyOf(chatJid, message), message: { [type]: content } },
+      'buffer',
+      {},
+      { reuploadRequest: sock.updateMediaMessage, logger: this.logger }, // WhatsApp drops old media; the phone uploads it again
+    );
+    mkdirSync(this.mediaDir, { recursive: true, mode: 0o700 });
+    const path = join(this.mediaDir, mediaFileName(message.id, message.media));
+    writeFileSync(path, data, { mode: 0o600 });
+    return path;
   }
 
   /** The open connection, once WhatsApp has delivered what arrived while it was closed. */
@@ -177,7 +216,14 @@ export class WhatsApp implements Client {
     if (!text) return;
     const sender = key.fromMe ? undefined : jidNormalizedUser((isJidGroup(chat) ? key.participant : chat) ?? undefined);
     if (sender && m.pushName) this.store.nameIfMissing(sender, m.pushName);
-    this.store.add(chat, { id: key.id, ts: toNumber(m.messageTimestamp), fromMe: !!key.fromMe, sender: sender || undefined, text });
+    this.store.add(chat, {
+      id: key.id,
+      ts: toNumber(m.messageTimestamp),
+      fromMe: !!key.fromMe,
+      sender: sender || undefined,
+      text,
+      media: mediaOf(m.message),
+    });
   }
 }
 
@@ -194,6 +240,35 @@ export function textOf(message: WAMessage['message']): string | undefined {
   const media = content[type] as { caption?: string | null; fileName?: string | null } | null | undefined;
   const label = `[${type.replace(/Message$/, '')}${media?.fileName ? `: ${media.fileName}` : ''}]`;
   return media?.caption ? `${label} ${media.caption}` : label;
+}
+
+/** The download keys of a photo, video, voice note, document or sticker. */
+export function mediaOf(message: WAMessage['message']): Media | undefined {
+  const content = normalizeMessageContent(message);
+  const type = getContentType(content);
+  if (!content || !type) return undefined;
+  const media = content[type] as
+    | { mediaKey?: Uint8Array | null; directPath?: string | null; mimetype?: string | null; fileName?: string | null }
+    | null
+    | undefined;
+  if (!media?.mediaKey || !media.directPath) return undefined;
+  return {
+    type,
+    mimetype: media.mimetype || 'application/octet-stream',
+    mediaKey: Buffer.from(media.mediaKey).toString('base64'),
+    directPath: media.directPath,
+    fileName: media.fileName || undefined,
+  };
+}
+
+/** "<id>.<ext>", from the document's own name or else the MIME type; both come from the sender, so only word characters survive. */
+export function mediaFileName(id: string, media: Media): string {
+  const ext = media.fileName ? extname(media.fileName).slice(1) : media.mimetype.split(';')[0]!.split('/')[1];
+  return `${id.replace(/\W/g, '')}.${ext?.replace(/\W/g, '') || 'bin'}`;
+}
+
+function keyOf(chatJid: string, message: Message): proto.IMessageKey {
+  return { remoteJid: chatJid, fromMe: message.fromMe, id: message.id, participant: isJidGroup(chatJid) ? message.sender : undefined };
 }
 
 const MIME: Record<string, string> = {

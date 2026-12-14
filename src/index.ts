@@ -16,7 +16,7 @@ mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
 const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || 'warn' }, pino.destination(2));
 const store = new Store(join(dataDir, 'store.json'));
-const server = createServer(new WhatsApp(join(dataDir, 'auth'), store, logger), store);
+const server = createServer(new WhatsApp(join(dataDir, 'auth'), join(dataDir, 'media'), store, logger), store);
 await server.connect(new StdioServerTransport());
 
 // The WhatsApp socket keeps the process alive, so leave when Claude Code closes the pipe or stops us.

@@ -6,11 +6,11 @@ import { beforeEach, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer, type Client as WhatsAppClient } from '../src/server.js';
-import { KEEP, Store } from '../src/store.js';
-import { fileContent, textOf } from '../src/whatsapp.js';
+import { KEEP, Store, type Media, type Message } from '../src/store.js';
+import { fileContent, mediaFileName, mediaOf, textOf } from '../src/whatsapp.js';
 
-const BOBCE = '15550001111@s.whatsapp.net';
-const BOBCE_LID = '111@lid';
+const ALICE = '15550001111@s.whatsapp.net';
+const ALICE_LID = '111@lid';
 const BOB = '15550002222@s.whatsapp.net';
 const BOB_STONE = '15550003333@s.whatsapp.net';
 const CLUB_GROUP = '120363000000000001@g.us';
@@ -19,14 +19,32 @@ const tempFile = (name: string) => join(mkdtempSync(join(tmpdir(), 'wa-mcp-')), 
 
 let store: Store;
 let sent: { jid: string; text?: string; path?: string; caption?: string }[];
+let histories: { jid: string; before: string; count: number }[];
+let downloads: { jid: string; id: string; media: Media }[];
+/** Download keys the phone still has, for messages cached without them */
+let phone: Map<string, Media>;
+
+const VOICE: Media = { type: 'audioMessage', mimetype: 'audio/ogg; codecs=opus', mediaKey: 'a2V5', directPath: '/v/t62/voice' };
 
 // Fake connection: these numbers are on WhatsApp, nothing else is.
 const fake: WhatsAppClient = {
   link: async () => 'ABCD1234',
   sync: async () => {},
-  exists: async (phone) => ([BOBCE, BOB, BOB_STONE].includes(`${phone}@s.whatsapp.net`) ? `${phone}@s.whatsapp.net` : undefined),
+  exists: async (phone) => ([ALICE, BOB, BOB_STONE].includes(`${phone}@s.whatsapp.net`) ? `${phone}@s.whatsapp.net` : undefined),
   sendText: async (jid, text) => void sent.push({ jid, text }),
   sendFile: async (jid, path, caption) => void sent.push({ jid, path, caption }),
+  // The phone answers with the messages before `before`, as WhatsApp's on-demand history does.
+  history: async (jid, before, count) => {
+    histories.push({ jid, before: before.id, count });
+    for (const m of store.messages(jid, KEEP).filter((m) => m.ts < before.ts)) {
+      const media = phone.get(m.id);
+      if (media) store.add(jid, { ...m, media });
+    }
+  },
+  download: async (jid, message) => {
+    downloads.push({ jid, id: message.id, media: message.media });
+    return `/media/${message.id}.ogg`;
+  },
 };
 
 async function connect() {
@@ -46,12 +64,15 @@ async function call(name: string, args: Record<string, unknown>) {
 beforeEach(() => {
   store = new Store(tempFile('store.json'));
   sent = [];
-  store.setName(BOBCE, 'Alice Smith');
+  histories = [];
+  downloads = [];
+  phone = new Map();
+  store.setName(ALICE, 'Alice Smith');
   store.setName(BOB, 'Bob');
   store.setName(BOB_STONE, 'Bob Stone');
   store.setName(CLUB_GROUP, 'Book Club');
-  store.add(BOBCE, { id: 'a', ts: 1_800_000_000, fromMe: false, sender: BOBCE, text: 'Are we still on for Friday' });
-  store.add(BOBCE, { id: 'b', ts: 1_800_000_060, fromMe: true, text: 'Yes, see you there' });
+  store.add(ALICE, { id: 'a', ts: 1_800_000_000, fromMe: false, sender: ALICE, text: 'Are we still on for Friday' });
+  store.add(ALICE, { id: 'b', ts: 1_800_000_060, fromMe: true, text: 'Yes, see you there' });
   store.add(CLUB_GROUP, { id: 'c', ts: 1_800_000_030, fromMe: false, sender: BOB, text: 'Next book is Dune' });
 });
 
@@ -59,7 +80,7 @@ describe('send_message', () => {
   it('sends to a contact named exactly, in any case', async () => {
     const result = await call('send_message', { to: 'alice smith', text: 'Done' });
     assert.equal(result.text, 'Sent to Alice Smith (+15550001111).');
-    assert.deepEqual(sent, [{ jid: BOBCE, text: 'Done' }]);
+    assert.deepEqual(sent, [{ jid: ALICE, text: 'Done' }]);
   });
 
   it('refuses a partial name, so a near match never gets the message', async () => {
@@ -121,6 +142,53 @@ describe('reading', () => {
   });
 });
 
+describe('download_media', () => {
+  const voiceNote = (id: string, ts: number, media?: Media): Message => ({ id, ts, fromMe: false, sender: BOB, text: '[audio]', media });
+
+  it('shows the id of each media message, and only of media messages', async () => {
+    store.add(BOB, voiceNote('v1', 1_800_000_100, VOICE));
+    store.add(BOB, { id: 't1', ts: 1_800_000_200, fromMe: true, text: 'Got it' });
+    const { text } = await call('read_messages', { chat: 'Bob' });
+    assert.match(text, /\[audio\] \(id v1\)$/m);
+    assert.match(text, /You: Got it$/m);
+  });
+
+  it('downloads a voice note and says how to transcribe it', async () => {
+    store.add(BOB, voiceNote('v1', 1_800_000_100, VOICE));
+    const result = await call('download_media', { chat: 'Bob', id: 'v1' });
+    assert.deepEqual(downloads, [{ jid: BOB, id: 'v1', media: VOICE }]);
+    assert.match(result.text, /^Saved to \/media\/v1\.ogg\nTo transcribe it: uv run \S+transcribe\.py \/media\/v1\.ogg$/);
+    assert.deepEqual(histories, []);
+  });
+
+  it('fetches the download keys of a message cached without them, anchored on the next newer message', async () => {
+    store.add(BOB, voiceNote('old', 1_800_000_100));
+    store.add(BOB, { id: 'newer', ts: 1_800_000_200, fromMe: true, text: 'Listening now' });
+    phone.set('old', VOICE);
+    await call('download_media', { chat: 'Bob', id: 'old' });
+    assert.deepEqual(histories, [{ jid: BOB, before: 'newer', count: 50 }]);
+    assert.deepEqual(downloads, [{ jid: BOB, id: 'old', media: VOICE }]);
+  });
+
+  it('explains why the newest message cannot be fetched again yet', async () => {
+    store.add(BOB, voiceNote('latest', 1_800_000_100));
+    const result = await call('download_media', { chat: 'Bob', id: 'latest' });
+    assert.ok(result.isError);
+    assert.match(result.text, /newest in the chat/);
+    assert.deepEqual(histories, []);
+    assert.deepEqual(downloads, []);
+  });
+
+  it('reports a message the phone sends back without a file', async () => {
+    store.add(BOB, voiceNote('gone', 1_800_000_100));
+    store.add(BOB, { id: 'newer', ts: 1_800_000_200, fromMe: true, text: 'Hm?' });
+    const result = await call('download_media', { chat: 'Bob', id: 'gone' });
+    assert.ok(result.isError);
+    assert.match(result.text, /did not send a file/);
+    assert.deepEqual(downloads, []);
+  });
+});
+
 describe('store', () => {
   it('keeps the latest messages per chat, without duplicates', () => {
     for (let i = 0; i < KEEP + 5; i++) store.add(BOB, { id: `m${i}`, ts: i, fromMe: false, sender: BOB, text: `${i}` });
@@ -132,16 +200,22 @@ describe('store', () => {
   });
 
   it('merges a chat that arrived under a private @lid ID into the phone number chat', () => {
-    store.add(BOBCE_LID, { id: 'lid1', ts: 1_800_000_090, fromMe: false, sender: BOBCE_LID, text: 'From lid' });
-    store.linkLid(BOBCE_LID, BOBCE);
-    assert.deepEqual(store.chats('Alice').map((c) => c.jid), [BOBCE]);
-    assert.equal(store.messages(BOBCE, 1)[0]!.text, 'From lid');
-    assert.equal(store.label(BOBCE_LID), 'Alice Smith (+15550001111)');
+    store.add(ALICE_LID, { id: 'lid1', ts: 1_800_000_090, fromMe: false, sender: ALICE_LID, text: 'From lid' });
+    store.linkLid(ALICE_LID, ALICE);
+    assert.deepEqual(store.chats('Alice').map((c) => c.jid), [ALICE]);
+    assert.equal(store.messages(ALICE, 1)[0]!.text, 'From lid');
+    assert.equal(store.label(ALICE_LID), 'Alice Smith (+15550001111)');
+  });
+
+  it('fills in download keys when a cached message arrives again with them', () => {
+    store.add(BOB, { id: 'v', ts: 1, fromMe: false, sender: BOB, text: '[audio]' });
+    store.add(BOB, { id: 'v', ts: 1, fromMe: false, sender: BOB, text: '[audio]', media: VOICE });
+    assert.deepEqual(store.messages(BOB, 5), [{ id: 'v', ts: 1, fromMe: false, sender: BOB, text: '[audio]', media: VOICE }]);
   });
 
   it('does not let a self-chosen name replace a saved one', () => {
-    store.nameIfMissing(BOBCE, 'alice🙂');
-    assert.equal(store.label(BOBCE), 'Alice Smith (+15550001111)');
+    store.nameIfMissing(ALICE, 'alice🙂');
+    assert.equal(store.label(ALICE), 'Alice Smith (+15550001111)');
   });
 
   it('survives a restart', () => {
@@ -162,6 +236,18 @@ describe('message text', () => {
     assert.equal(textOf({ imageMessage: { caption: 'site photo' } }), '[image] site photo');
     assert.equal(textOf({ documentMessage: { fileName: 'bill.pdf' } }), '[document: bill.pdf]');
     assert.equal(textOf({ reactionMessage: { text: '👍' } }), undefined);
+  });
+
+  it('keeps the download keys of media messages', () => {
+    const media = mediaOf({ audioMessage: { mediaKey: Buffer.from('key'), directPath: '/v/t62/x', mimetype: 'audio/ogg; codecs=opus', ptt: true } });
+    assert.deepEqual(media, { type: 'audioMessage', mimetype: 'audio/ogg; codecs=opus', mediaKey: 'a2V5', directPath: '/v/t62/x', fileName: undefined });
+    assert.equal(mediaOf({ conversation: 'hi' }), undefined);
+  });
+
+  it('names downloads by message id and a safe extension', () => {
+    assert.equal(mediaFileName('3A52EF', VOICE), '3A52EF.ogg');
+    assert.equal(mediaFileName('3A52EF', { ...VOICE, type: 'documentMessage', mimetype: 'application/pdf', fileName: 'Bill (final).PDF' }), '3A52EF.PDF');
+    assert.equal(mediaFileName('../3A', { ...VOICE, fileName: 'x.s/h' }), '3A.bin');
   });
 
   it('sends photos and MP4s as media, other files as documents', () => {

@@ -57,6 +57,19 @@ Your recent chats then sync in, which takes a minute or two. The device appears 
 | `read_messages` | `chat`, `limit?` | The latest messages in one chat, found by name, part of a name, number or JID |
 | `send_message` | `to`, `text` | Sends a text message |
 | `send_file` | `to`, `path`, `caption?` | Sends a local file: JPG/PNG as a photo, MP4 as a video, anything else as a document |
+| `download_media` | `chat`, `id` | Saves the photo, video, voice note, document or sticker of a message, using the `id` that `read_messages` shows after it |
+
+## Voice notes
+
+`download_media` saves a voice note as an `.ogg` file. To transcribe it on your machine, install [uv](https://docs.astral.sh/uv/) and run:
+
+```sh
+uv run scripts/transcribe.py ~/.whatsapp-mcp/media/<id>.ogg
+```
+
+The script runs [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on the CPU, so the audio never leaves your machine. It also takes videos. The first run downloads the model, about 1.6 GB. It detects the language per file; pass `--language`, for example `--language es`, when it guesses wrong. Set `WHISPER_MODEL` to use a smaller model such as `small`.
+
+Messages cached before media downloads existed have no download keys. For those, `download_media` asks your phone for the chat history before the next newer message, which brings the keys back. The newest message in a chat has nothing newer to ask from, so it can be downloaded only after another message arrives.
 
 The send tools need a name that matches a contact or group exactly, or a phone number, so a near match never gets the message. The server's instructions tell the assistant to show you each message and wait for your approval before it sends.
 
@@ -73,6 +86,7 @@ Everything stays on your machine, in `~/.whatsapp-mcp`:
 
 - `auth/` holds the login keys. Anyone who copies them can read and send your messages, so keep the folder private.
 - `store.json` holds chat names and cached messages.
+- `media/` holds the files `download_media` saved.
 
 To unlink, remove the device under **Linked devices** on your phone, or delete `~/.whatsapp-mcp`.
 
