@@ -106,6 +106,14 @@ export class WhatsApp implements Client {
     return path;
   }
 
+  /** Closes the connection without reconnecting. Baileys may still be writing its login files afterwards. */
+  close(): void {
+    const sock = this.sock;
+    this.sock = undefined;
+    this.conn = undefined;
+    sock?.end(undefined);
+  }
+
   /** The open connection, once WhatsApp has delivered what arrived while it was closed. */
   private ready(): Promise<WASocket> {
     if (!this.linked()) return Promise.reject(new Error(NOT_LINKED));
