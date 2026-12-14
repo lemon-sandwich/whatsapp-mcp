@@ -2,27 +2,33 @@
   "name": "whatsapp-mcp",
   "version": "0.1.0",
   "private": true,
-  "description": "MCP server that reads and sends WhatsApp messages as a linked device on your own number",
+  "description": "WhatsApp on your own number for developers: an MCP server for AI assistants, and a triage engine that turns client messages into Jira tickets, urgent alerts and replies",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "whatsapp-mcp": "dist/src/index.js"
+    "whatsapp-mcp": "dist/src/index.js",
+    "whatsapp-triage": "dist/src/triage/main.js"
   },
   "scripts": {
     "build": "tsc",
+    "triage": "node dist/src/triage/main.js",
     "test": "tsc && node --test \"dist/test/**/*.test.js\""
   },
   "engines": {
     "node": ">=22.9"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "baileys": "7.2.1",
+    "ioredis": "^6.2.0",
+    "nodemailer": "^10.6.7",
     "pino": "^9.14.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "@types/nodemailer": "^8.0.2",
     "typescript": "^5.9.3"
   }
 }

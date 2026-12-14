@@ -24,6 +24,8 @@ import type { Logger } from 'pino';
 import type { Client } from './server.js';
 import type { Media, Message, Store } from './store.js';
 
+export type MessageListener = (chatJid: string, message: Message) => void;
+
 export const NOT_LINKED =
   'WhatsApp is not linked. Ask the user for their WhatsApp number with country code, then call link_whatsapp.';
 
@@ -36,6 +38,7 @@ export class WhatsApp implements Client {
   private sock?: WASocket;
   /** Stops the latest socket's login-file writes and resolves once those in flight have finished. */
   private retire?: () => Promise<void>;
+  private readonly listeners: MessageListener[] = [];
 
   constructor(
     private readonly authDir: string,
@@ -69,8 +72,20 @@ export class WhatsApp implements Client {
     return result?.exists ? result.jid : undefined;
   }
 
-  async sendText(jid: string, text: string): Promise<void> {
-    await (await this.ready()).sendMessage(jid, { text });
+  /** Returns the sent message's id. */
+  async sendText(jid: string, text: string): Promise<string | undefined> {
+    return (await (await this.ready()).sendMessage(jid, { text }))?.key.id ?? undefined;
+  }
+
+  /** Calls `listener` for each message WhatsApp delivers, live or held while offline; not for history syncs. */
+  onMessage(listener: MessageListener): void {
+    this.listeners.push(listener);
+  }
+
+  /** This account's own chat JIDs, phone-number and LID form, once connected. */
+  me(): string[] {
+    const user = this.sock?.user;
+    return [user?.id, user?.lid].filter((jid): jid is string => !!jid).map((jid) => jidNormalizedUser(jid));
   }
 
   async sendFile(jid: string, path: string, caption?: string): Promise<void> {
@@ -220,7 +235,19 @@ export class WhatsApp implements Client {
     sock.ev.on('contacts.update', (contacts) => contacts.forEach((c) => this.contact(c)));
     sock.ev.on('groups.upsert', (groups) => groups.forEach((g) => store.setName(g.id, g.subject)));
     sock.ev.on('groups.update', (groups) => groups.forEach((g) => g.id && g.subject && store.setName(g.id, g.subject)));
-    sock.ev.on('messages.upsert', ({ messages }) => messages.forEach((m) => this.message(m)));
+    sock.ev.on('messages.upsert', ({ messages }) => {
+      for (const m of messages) {
+        const saved = this.message(m);
+        if (!saved) continue;
+        for (const listener of this.listeners) {
+          try {
+            listener(store.pn(saved.chat), saved.message);
+          } catch (e) {
+            this.logger.error(e, 'message listener failed');
+          }
+        }
+      }
+    });
   }
 
   private fetchGroupNames(sock: WASocket): void {
@@ -242,24 +269,26 @@ export class WhatsApp implements Client {
     else if (c.notify || c.verifiedName) this.store.nameIfMissing(id, (c.notify || c.verifiedName)!);
   }
 
-  private message(m: WAMessage): void {
+  private message(m: WAMessage): { chat: string; message: Message } | undefined {
     const { key } = m;
     const chat = jidNormalizedUser(key.remoteJid ?? undefined);
-    if (!chat || !key.id || isJidBroadcast(chat) || isJidNewsletter(chat)) return;
+    if (!chat || !key.id || isJidBroadcast(chat) || isJidNewsletter(chat)) return undefined;
     if (key.remoteJidAlt) this.linkLid(chat, key.remoteJidAlt);
     if (key.participant && key.participantAlt) this.linkLid(key.participant, key.participantAlt);
     const text = textOf(m.message);
-    if (!text) return;
+    if (!text) return undefined;
     const sender = key.fromMe ? undefined : jidNormalizedUser((isJidGroup(chat) ? key.participant : chat) ?? undefined);
     if (sender && m.pushName) this.store.nameIfMissing(sender, m.pushName);
-    this.store.add(chat, {
+    const message: Message = {
       id: key.id,
       ts: toNumber(m.messageTimestamp),
       fromMe: !!key.fromMe,
       sender: sender || undefined,
       text,
       media: mediaOf(m.message),
-    });
+    };
+    this.store.add(chat, message);
+    return { chat, message };
   }
 }
 

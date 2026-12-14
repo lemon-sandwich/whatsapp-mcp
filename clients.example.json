@@ -1,0 +1,17 @@
+{
+  "clients": [
+    {
+      "name": "Acme Corp",
+      "chats": ["+1 415 555 0100", "120363000000000001@g.us"],
+      "jiraProjectKey": "ACME",
+      "defaultAssignee": "developer@your-team.example",
+      "projectContext": "Online shop. Staging: https://staging.acme.example. We maintain the storefront and checkout; the client manages hosting."
+    },
+    {
+      "name": "Globex",
+      "chats": ["+44 20 7946 0000"],
+      "jiraProjectKey": "GLX",
+      "autoReply": false
+    }
+  ]
+}

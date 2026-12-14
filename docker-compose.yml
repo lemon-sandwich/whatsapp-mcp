@@ -1,0 +1,28 @@
+# docker compose up -d                  engine only (debounce buffer in memory)
+# docker compose --profile redis up -d  engine + Redis; set REDIS_URL=redis://redis:6379 in .env
+services:
+  triage:
+    build: .
+    env_file: .env
+    environment:
+      WHATSAPP_DATA_DIR: /data
+      CLIENTS_FILE: /app/clients.json
+    volumes:
+      - whatsapp-data:/data
+      - ./clients.json:/app/clients.json:ro
+    ports:
+      - "${PORT:-3000}:3000"
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+volumes:
+  whatsapp-data:
+  redis-data:

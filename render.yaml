@@ -1,0 +1,38 @@
+# Render Blueprint: New > Blueprint, pick this repo. A persistent disk needs a paid instance type;
+# without one, every deploy loses the WhatsApp login and needs a new pairing code.
+services:
+  - type: web
+    name: whatsapp-triage
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    numInstances: 1
+    disk:
+      name: whatsapp-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: WHATSAPP_PHONE
+        sync: false
+      - key: CLIENTS_JSON
+        sync: false
+      - key: LLM_PROVIDER
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: JIRA_BASE_URL
+        sync: false
+      - key: JIRA_EMAIL
+        sync: false
+      - key: JIRA_API_TOKEN
+        sync: false
+      - key: SLACK_WEBHOOK_URL
+        sync: false
+      - key: ALERT_EMAIL_TO
+        sync: false
+      - key: ALERT_EMAIL_FROM
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: DRY_RUN
+        value: "true"

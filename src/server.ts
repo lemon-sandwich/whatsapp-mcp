@@ -13,7 +13,8 @@ export interface Client {
   sync(): Promise<void>;
   /** The number's JID, or undefined when it is not on WhatsApp. */
   exists(phone: string): Promise<string | undefined>;
-  sendText(jid: string, text: string): Promise<void>;
+  /** Returns the sent message's id. */
+  sendText(jid: string, text: string): Promise<string | undefined>;
   sendFile(jid: string, path: string, caption?: string): Promise<void>;
   /** Asks the phone for up to `count` messages sent before `before`; their download keys reach the store. */
   history(chatJid: string, before: Message, count: number): Promise<void>;
