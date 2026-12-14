@@ -34,6 +34,8 @@ export const NOT_LINKED =
 export class WhatsApp implements Client {
   private conn?: Promise<WASocket>;
   private sock?: WASocket;
+  /** Stops the latest socket's login-file writes and resolves once those in flight have finished. */
+  private retire?: () => Promise<void>;
 
   constructor(
     private readonly authDir: string,
@@ -42,10 +44,15 @@ export class WhatsApp implements Client {
     private readonly logger: Logger,
   ) {}
 
-  async link(phone: string): Promise<string | undefined> {
-    if (this.linked()) return undefined;
+  async link(phone: string, relink = false): Promise<string | undefined> {
+    if (this.linked()) {
+      if (!relink) return undefined;
+      // Removes this device on the phone. The store stays, and the new link's history sync fills in missing download keys.
+      await (await this.ready()).logout();
+    }
     this.sock?.end(undefined);
     this.sock = undefined;
+    await this.retire?.(); // a write landing after the wipe would crash the server or leave the old device's files behind
     rmSync(this.authDir, { recursive: true, force: true }); // drop a half-finished link
     return new Promise((resolve, reject) => {
       this.conn = this.start((sock) => sock.requestPairingCode(phone).then(resolve, reject));
@@ -135,9 +142,27 @@ export class WhatsApp implements Client {
   private async start(onQr?: (sock: WASocket) => void): Promise<WASocket> {
     mkdirSync(this.authDir, { recursive: true, mode: 0o700 });
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    let retired = false;
+    const writes = new Set<Promise<void>>();
+    const save = (write: () => Promise<void>): Promise<void> => {
+      if (retired) return Promise.resolve();
+      const done: Promise<void> = write()
+        .catch((e) => this.logger.warn(e, 'saving the WhatsApp login failed'))
+        .finally(() => writes.delete(done));
+      writes.add(done);
+      return done;
+    };
+    const retire = async () => {
+      retired = true;
+      await Promise.allSettled(writes);
+    };
+    this.retire = retire;
     // Baileys keeps every message's secret forever, one file each (tens of thousands after one history sync).
     // Secrets only decrypt poll votes, encrypted reactions and edits, which this server ignores.
-    const keys: typeof state.keys = { ...state.keys, set: ({ 'message-secret': _, ...data }) => state.keys.set(data) };
+    const keys: typeof state.keys = {
+      ...state.keys,
+      set: ({ 'message-secret': _, ...data }) => save(async () => state.keys.set(data)),
+    };
     // A browser, not 'Desktop': WhatsApp refuses phone-number pairing from desktop apps (bad-request).
     // markOnlineOnConnect false: an online linked device stops the phone's notifications.
     const sock = makeWASocket({
@@ -147,7 +172,7 @@ export class WhatsApp implements Client {
       markOnlineOnConnect: false,
     });
     this.sock = sock;
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', () => void save(saveCreds));
     this.listen(sock);
 
     return new Promise((resolve, reject) => {
@@ -165,7 +190,10 @@ export class WhatsApp implements Client {
         if (this.sock !== sock) return; // a socket link() already replaced
         this.sock = undefined;
         this.conn = undefined;
-        if (code === DisconnectReason.loggedOut) rmSync(this.authDir, { recursive: true, force: true });
+        if (code === DisconnectReason.loggedOut) {
+          void retire();
+          rmSync(this.authDir, { recursive: true, force: true });
+        }
         if (code === DisconnectReason.restartRequired) {
           // WhatsApp asks for this right after a new link, then sends the chat history.
           this.conn = this.start();

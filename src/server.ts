@@ -7,8 +7,8 @@ import { KEEP, type Media, type Message, type Store } from './store.js';
 
 /** The WhatsApp connection, as the tools use it. */
 export interface Client {
-  /** The 8-character pairing code, or undefined when already linked. */
-  link(phone: string): Promise<string | undefined>;
+  /** The 8-character pairing code, or undefined when already linked and not relinking. */
+  link(phone: string, relink?: boolean): Promise<string | undefined>;
   /** Connects and waits for messages that arrived while offline. */
   sync(): Promise<void>;
   /** The number's JID, or undefined when it is not on WhatsApp. */
@@ -68,12 +68,20 @@ export function createServer(client: Client, store: Store): McpServer {
     'link_whatsapp',
     {
       description:
-        "Link the user's WhatsApp number to this server as a linked device. Returns a code the user enters on their phone. Does nothing if already linked.",
-      inputSchema: { phone: phoneSchema },
+        "Link the user's WhatsApp number to this server as a linked device. Returns a code the user enters on their phone. Does nothing if already linked, unless relink is true.",
+      inputSchema: {
+        phone: phoneSchema,
+        relink: z
+          .boolean()
+          .optional()
+          .describe(
+            'Unlink this device and link it again, so the phone re-sends recent chat history with download keys. Saved chats are kept. Only when the user asks for it.',
+          ),
+      },
     },
-    async ({ phone }) => {
+    async ({ phone, relink }) => {
       const digits = phone.replace(/\D/g, '');
-      const code = await client.link(digits);
+      const code = await client.link(digits, relink);
       if (!code) return text('WhatsApp is already linked.');
       return text(
         `Pairing code: ${code.slice(0, 4)}-${code.slice(4)}\n\n` +
@@ -186,7 +194,8 @@ export function createServer(client: Client, store: Store): McpServer {
     if (!newer) {
       throw new Error(
         'This message was cached before media downloads were supported, and it is the newest in the chat. ' +
-          'WhatsApp re-sends a message only as history before a newer one, so it can be downloaded once another message arrives in this chat.',
+          'WhatsApp re-sends a message only as history before a newer one, so it can be downloaded once another message arrives in this chat. ' +
+          'To get it now, the user can re-link (link_whatsapp with relink true): the phone then re-sends recent history with download keys.',
       );
     }
     await client.history(jid, newer, 50);

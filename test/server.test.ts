@@ -26,9 +26,9 @@ let phone: Map<string, Media>;
 
 const VOICE: Media = { type: 'audioMessage', mimetype: 'audio/ogg; codecs=opus', mediaKey: 'a2V5', directPath: '/v/t62/voice' };
 
-// Fake connection: these numbers are on WhatsApp, nothing else is.
+// Fake connection: already linked, and these numbers are on WhatsApp, nothing else is.
 const fake: WhatsAppClient = {
-  link: async () => 'ABCD1234',
+  link: async (_phone, relink) => (relink ? 'ABCD1234' : undefined),
   sync: async () => {},
   exists: async (phone) => ([ALICE, BOB, BOB_STONE].includes(`${phone}@s.whatsapp.net`) ? `${phone}@s.whatsapp.net` : undefined),
   sendText: async (jid, text) => void sent.push({ jid, text }),
@@ -74,6 +74,16 @@ beforeEach(() => {
   store.add(ALICE, { id: 'a', ts: 1_800_000_000, fromMe: false, sender: ALICE, text: 'Are we still on for Friday' });
   store.add(ALICE, { id: 'b', ts: 1_800_000_060, fromMe: true, text: 'Yes, see you there' });
   store.add(CLUB_GROUP, { id: 'c', ts: 1_800_000_030, fromMe: false, sender: BOB, text: 'Next book is Dune' });
+});
+
+describe('link_whatsapp', () => {
+  it('leaves an existing link alone', async () => {
+    assert.equal((await call('link_whatsapp', { phone: '+1 555 000 1111' })).text, 'WhatsApp is already linked.');
+  });
+
+  it('pairs again on relink, so the phone re-sends history with download keys', async () => {
+    assert.match((await call('link_whatsapp', { phone: '+1 555 000 1111', relink: true })).text, /^Pairing code: ABCD-1234/);
+  });
 });
 
 describe('send_message', () => {

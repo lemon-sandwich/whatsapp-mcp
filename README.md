@@ -52,7 +52,7 @@ Your recent chats then sync in, which takes a minute or two. The device appears 
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `link_whatsapp` | `phone` | Returns a pairing code; does nothing if already linked |
+| `link_whatsapp` | `phone`, `relink?` | Returns a pairing code; does nothing if already linked, unless `relink` is true |
 | `list_chats` | `query?`, `limit?` | Chats with their last message, latest first |
 | `read_messages` | `chat`, `limit?` | The latest messages in one chat, found by name, part of a name, number or JID |
 | `send_message` | `to`, `text` | Sends a text message |
@@ -69,7 +69,7 @@ uv run scripts/transcribe.py ~/.whatsapp-mcp/media/<id>.ogg
 
 The script runs [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on the CPU, so the audio never leaves your machine. It also takes videos. The first run downloads the model, about 1.6 GB. It detects the language per file; pass `--language`, for example `--language es`, when it guesses wrong. Set `WHISPER_MODEL` to use a smaller model such as `small`.
 
-Messages cached before media downloads existed have no download keys. For those, `download_media` asks your phone for the chat history before the next newer message, which brings the keys back. The newest message in a chat has nothing newer to ask from, so it can be downloaded only after another message arrives.
+Messages cached before media downloads existed have no download keys. For those, `download_media` asks your phone for the chat history before the next newer message, which brings the keys back. The newest message in a chat has nothing newer to ask from. To fetch those too, ask the assistant to re-link WhatsApp: it calls `link_whatsapp` with `relink`, which unlinks the device and gives you a new pairing code. After you enter it, your phone re-sends your recent chats with their download keys. Your saved chats stay.
 
 The send tools need a name that matches a contact or group exactly, or a phone number, so a near match never gets the message. The server's instructions tell the assistant to show you each message and wait for your approval before it sends.
 
